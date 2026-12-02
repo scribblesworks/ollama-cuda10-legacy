@@ -31,6 +31,7 @@ COPY --from=cuda-build /build/llama.cpp/server /usr/lib/ollama/llama-server-lega
 COPY --from=cuda-build /cuda-arch /cuda-device-info /usr/lib/ollama/
 COPY --from=upstream-ollama /ollama /usr/bin/ollama
 COPY --chmod=755 llama-server-compat.py /usr/lib/ollama/llama-server
+COPY legacy_cuda_fit.py /usr/lib/ollama/
 COPY LICENSE.llama.cpp LICENSE.ollama /usr/share/doc/ollama-cuda10/
 ENV LD_LIBRARY_PATH=/opt/cuda102 OLLAMA_HOST=0.0.0.0:11434
 EXPOSE 11434

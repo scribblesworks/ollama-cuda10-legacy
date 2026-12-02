@@ -12,7 +12,7 @@ services:
       OLLAMA_NO_CLOUD: "1"
       OLLAMA_GO_TEMPLATE: "1"
       OLLAMA_CONTEXT_LENGTH: "${OLLAMA_CONTEXT_LENGTH:-512}"
-      LEGACY_CUDA_GPU_LAYERS: "${LEGACY_CUDA_GPU_LAYERS:-24}"
+      LEGACY_CUDA_GPU_LAYERS: "${LEGACY_CUDA_GPU_LAYERS:-auto}"
     volumes:
       - models:/root/.ollama
     devices:

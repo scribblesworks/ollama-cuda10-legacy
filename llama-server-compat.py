@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from legacy_cuda_fit import MIB, fit_layers, model_layout
+
 
 GPU_LAYER_FLAGS = {"-ngl", "--n-gpu-layers", "--gpu-layers"}
 
@@ -73,12 +75,64 @@ def translate(args):
                 raise ValueError(f"legacy runner does not support {arg} {value}")
             continue
         result.append(arg)
-    if not GPU_LAYER_FLAGS.intersection(result):
-        layers = int(os.getenv("LEGACY_CUDA_GPU_LAYERS", "24"))
-        if layers < 0:
-            raise ValueError("LEGACY_CUDA_GPU_LAYERS must be nonnegative")
-        result.extend(("-ngl", str(layers)))
     return result
+
+
+def argument(args, flags, default=None):
+    result = default
+    for index, arg in enumerate(args):
+        if arg in flags:
+            if index + 1 == len(args):
+                raise ValueError(f"{arg} requires a value")
+            result = args[index + 1]
+    return result
+
+
+def configure_offload(launch, directory, arch):
+    if {"--mmproj", "-mm", "--mmproj-url", "-mmu"}.intersection(launch):
+        raise ValueError("the CUDA 10.2 text runner does not support a vision projector")
+
+    requested = argument(launch, GPU_LAYER_FLAGS)
+    explicit = requested is not None
+    if not explicit:
+        requested = os.getenv("LEGACY_CUDA_GPU_LAYERS", "auto").strip() or "auto"
+    context = int(argument(launch, {"-c", "--ctx-size", "--ctx_size"}, 512))
+    batch = int(argument(launch, {"-b", "--batch-size"}, 2048))
+    if context < 0 or batch <= 0:
+        raise ValueError("context must be nonnegative and batch size must be positive")
+
+    if requested != "auto":
+        layers = int(requested)
+        if layers < 0:
+            raise ValueError("GPU layers must be nonnegative or auto")
+        if layers and selected_device(directory, arch) is None:
+            raise ValueError(f"No visible CUDA device for sm_{arch}; use num_gpu=0 for CPU inference")
+        details = f"explicit selection, context={context}, batch={batch}"
+    else:
+        layers = 0
+        device = selected_device(directory, arch)
+        if device is None:
+            details = "no visible CUDA device"
+        elif device[4] <= 256:
+            details = f"{device[4]} MiB free, within the minimum VRAM reserve"
+        else:
+            try:
+                layout = model_layout(argument(launch, {"-m", "--model"}))
+                layers, context, reserve = fit_layers(
+                    layout, device[4], context, batch, not {"-nkvo", "--no-kv-offload"}.intersection(launch)
+                )
+                details = f"{device[4]} MiB free, {reserve / MIB:.0f} MiB reserved, context={context}, batch={batch}"
+            except (OSError, ValueError, KeyError) as exc:
+                details = f"cannot estimate VRAM safely: {exc}"
+
+    print(f"CUDA offload: requested={requested}, selected={layers} ({details}); "
+          "see runner's offloaded layer count for actual placement", file=sys.stderr)
+    if not explicit:
+        launch.extend(("-ngl", str(layers)))
+    elif requested == "auto":
+        for index, arg in enumerate(launch[:-1]):
+            if arg in GPU_LAYER_FLAGS:
+                launch[index + 1] = str(layers)
 
 
 def main(args):
@@ -88,13 +142,7 @@ def main(args):
         report_device(directory, arch, "--list-devices" in args)
         return
     launch = translate(args)
-    for index, value in enumerate(launch):
-        if value in GPU_LAYER_FLAGS:
-            if index + 1 == len(launch):
-                raise ValueError(f"{value} requires a layer count")
-            if int(launch[index + 1]) != 0 and selected_device(directory, arch) is None:
-                raise ValueError(f"No visible CUDA device for sm_{arch}; use num_gpu=0 for CPU inference")
-            break
+    configure_offload(launch, directory, arch)
     runner = directory / "llama-server-legacy"
     os.execv(runner, [str(runner), *launch])
 

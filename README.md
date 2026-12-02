@@ -58,7 +58,11 @@ curl -fsS http://127.0.0.1:11434/api/generate \
 docker compose logs ollama
 ```
 
-Check the logs for a positive GPU layer-offload count. Set `LEGACY_CUDA_GPU_LAYERS` or use the request option `num_gpu` to adjust offload. Lower the layer count and context length if GPU memory is limited. Ollama runs as root inside the container and uses `/root/.ollama` for state and models, as in the official image. `docker compose down` stops the service and retains the volume.
+The CUDA 10.2 text runner selects how many layers to offload from the free VRAM it sees at model startup. It estimates the size of the last layers and their F16 KV cache, and reserves memory for the requested context and batch. Automatic fit covers single-file Llama, Qwen2, and Qwen3 text GGUFs. It selects CPU when it cannot estimate safely or no layer fits. The estimate cannot reserve memory against other processes. If a later allocation fails, reduce the context or request `num_gpu: 0` to use the CPU.
+
+For tests, set `LEGACY_CUDA_GPU_LAYERS` to a nonnegative integer or pass the Ollama request option `num_gpu`. The request takes priority. An explicit positive count bypasses the fit estimate. Compare the wrapper's requested and selected counts with the runner's actual `offloaded N/M layers to GPU` line. The legacy runner rejects vision projectors. The separate CUDA vision experiment keeps text on CPU and checks VRAM for each projector matrix independently.
+
+Ollama runs as root inside the container and uses `/root/.ollama` for state and models, as in the official image. `docker compose down` stops the service and retains the volume.
 
 If you use a separate Compose file with the previous image, mount the same volume or host directory at `/root/.ollama` instead of `/var/lib/ollama`. Remove any old `HOME`, `OLLAMA_MODELS`, or `user: "65534:65534"` overrides. The existing top-level `models/` directory will be picked up at the new mount point.
 
