@@ -2,5 +2,6 @@
 models
 
 .env
+AGENTS.local.md
 
 .build/
