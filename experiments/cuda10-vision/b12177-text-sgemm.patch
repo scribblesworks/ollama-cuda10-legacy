@@ -1,0 +1,88 @@
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -27,6 +27,7 @@
+     std::unique_ptr<char[]> work_data;
+     size_t work_size = 0;
+     using cuda_sgemm_t = const char * (*)(int, int, int, const float *, const float *, float *, size_t *, uint64_t *);
++    bool cuda_text = false;
+     void * cuda_library = nullptr;
+     cuda_sgemm_t cuda_sgemm = nullptr;
+     using cuda_ffn_t = const char * (*)(int, int, int, int, const float *, const float *, const float *,
+@@ -264,6 +265,8 @@
+ static enum ggml_status ggml_backend_blas_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend->context;
+ 
++    const size_t calls = ctx->cuda_calls;
++    const size_t fallbacks = ctx->cuda_fallbacks;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         struct ggml_tensor * node = cgraph->nodes[i];
+ 
+@@ -292,6 +295,11 @@
+         }
+     }
+ 
++    if (ctx->cuda_text && (ctx->cuda_calls != calls || ctx->cuda_fallbacks != fallbacks)) {
++        GGML_LOG_INFO("text BLAS: CUDA10 SGEMM planes=%zu, CPU SGEMM fallback planes=%zu; last fallback=%s\n",
++                ctx->cuda_calls - calls, ctx->cuda_fallbacks - fallbacks,
++                ctx->cuda_fallbacks == fallbacks ? "none" : ctx->cuda_last_fallback.c_str());
++    }
+     return GGML_STATUS_SUCCESS;
+ 
+     GGML_UNUSED(backend);
+@@ -411,7 +419,15 @@
+     };
+ }
+ 
++static ggml_backend_t ggml_backend_blas_init_kepler(const char * path, bool vision);
++
+ static ggml_backend_t ggml_backend_blas_device_init_backend(ggml_backend_dev_t dev, const char * params) {
++    const char * path = std::getenv("LLAMA_KEPLER_TEXT_LIBRARY");
++    if (path && *path) {
++        if (auto backend = ggml_backend_blas_init_kepler(path, false)) {
++            return backend;
++        }
++    }
+     return ggml_backend_blas_init();
+ 
+     GGML_UNUSED(dev);
+@@ -540,24 +556,25 @@
+     GGML_UNUSED(index);
+ }
+ 
+-static ggml_backend_t ggml_backend_blas_init_kepler_vision(const char * path) {
++static ggml_backend_t ggml_backend_blas_init_kepler(const char * path, bool vision) {
+     void * library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+     if (!library) {
+-        GGML_LOG_WARN("vision CUDA10 library unavailable: %s\n", dlerror());
++        GGML_LOG_WARN("%s CUDA10 library unavailable: %s\n", vision ? "vision" : "text", dlerror());
+         return nullptr;
+     }
+     auto fn = reinterpret_cast<ggml_backend_blas_context::cuda_sgemm_t>(dlsym(library, "kepler_vision_sgemm_v3"));
+     if (!fn) {
+-        GGML_LOG_WARN("vision CUDA10 SGEMM symbol unavailable: %s\n", dlerror());
++        GGML_LOG_WARN("%s CUDA10 SGEMM symbol unavailable: %s\n", vision ? "vision" : "text", dlerror());
+         dlclose(library);
+         return nullptr;
+     }
+     auto backend = ggml_backend_blas_init();
+     auto * ctx = static_cast<ggml_backend_blas_context *>(backend->context);
++    ctx->cuda_text = !vision;
+     ctx->cuda_library = library;
+     ctx->cuda_sgemm = fn;
+     const char * resident = std::getenv("LLAMA_KEPLER_VISION_RESIDENT");
+-    if (resident && std::strcmp(resident, "1") == 0) {
++    if (vision && resident && std::strcmp(resident, "1") == 0) {
+         ctx->cuda_ffn = reinterpret_cast<ggml_backend_blas_context::cuda_ffn_t>(
+             dlsym(library, "kepler_vision_swiglu_v1"));
+         if (!ctx->cuda_ffn) {
+@@ -567,6 +584,10 @@
+     return backend;
+ }
+ 
++static ggml_backend_t ggml_backend_blas_init_kepler_vision(const char * path) {
++    return ggml_backend_blas_init_kepler(path, true);
++}
++
+ static const float * resident_f32(const ggml_tensor * weight, std::vector<float> & converted) {
+     if (weight->type == GGML_TYPE_F32) {
+         return static_cast<const float *>(weight->data);

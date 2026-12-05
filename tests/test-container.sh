@@ -4,7 +4,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 device="${NVIDIA_CDI_DEVICE:-nvidia.com/gpu=0}"
 gpu="${NVIDIA_SMI_GPU:-${device#nvidia.com/gpu=}}"
 port="${TEST_PORT:-11436}"
-image="${OLLAMA_LEGACY_IMAGE:-ollama-cuda10:local}"
+# Native offload regression: this test checks for GPU-owned text layers.
+image="${OLLAMA_CUDA_IMAGE:-ollama-cuda:native}"
 candidate=ollama-cuda10-test-$$
 docker run -d --rm --name "$candidate" --device "$device" \
     -p "127.0.0.1:$port:11434" -v /root/.ollama \

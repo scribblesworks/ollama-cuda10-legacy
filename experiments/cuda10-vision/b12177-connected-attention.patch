@@ -1,0 +1,99 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,10 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <cstdlib>
++#if defined(__linux__)
++#include <dlfcn.h>
++#endif
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -9585,9 +9589,85 @@
+     }
+ }
+ 
++#if defined(__linux__)
++namespace {
++struct kepler_attention_view {
++    const void * data;
++    size_t row_stride;
++    size_t head_stride;
++};
++
++using kepler_attention_fn = const char * (*)(int, int, int, int, int, float,
++    const kepler_attention_view *, float *, size_t *, uint64_t *);
++
++kepler_attention_fn kepler_attention_bridge() {
++    static const auto fn = []() -> kepler_attention_fn {
++        const char * path = std::getenv("LLAMA_KEPLER_ATTENTION_LIBRARY");
++        if (!path || !*path) return nullptr;
++        void * library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++        if (!library) return nullptr;
++        auto symbol = reinterpret_cast<kepler_attention_fn>(dlsym(library, "kepler_attention_v1"));
++        if (!symbol) dlclose(library);
++        return symbol;
++    }();
++    return fn;
++}
++
++bool kepler_connected_attention(const ggml_compute_params * params, ggml_tensor * dst) {
++    const auto fn = kepler_attention_bridge();
++    if (!fn || !params->wdata || params->wsize < 1) return false;
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    float scale, max_bias, softcap;
++    memcpy(&scale, dst->op_params, sizeof(float));
++    memcpy(&max_bias, dst->op_params + 1, sizeof(float));
++    memcpy(&softcap, dst->op_params + 2, sizeof(float));
++    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
++        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->ne[0] != k->ne[0] ||
++        q->ne[0] != v->ne[0] || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] ||
++        q->nb[0] != sizeof(float) || k->nb[0] != 2 || v->nb[0] != 2 ||
++        !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32 ||
++        dst->src[4] || dst->src[5] || max_bias != 0 || softcap != 0 ||
++        (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 ||
++                  mask->ne[2] != 1 || mask->ne[3] != 1))) return false;
++    const int max_kv = dst->op_params[4];
++    const int nk = max_kv > 0 ? std::min<int64_t>(max_kv, k->ne[1]) : k->ne[1];
++    if (mask && (mask->ne[0] < nk || mask->ne[1] < q->ne[1])) return false;
++    auto * completed = static_cast<unsigned char *>(params->wdata);
++    if (params->ith == 0) {
++        const kepler_attention_view views[] = {
++            {q->data, q->nb[1], q->nb[2]}, {k->data, k->nb[1], k->nb[2]},
++            {v->data, v->nb[1], v->nb[2]}, {mask ? mask->data : nullptr, mask ? mask->nb[1] : 0, 0},
++        };
++        uint64_t ns[7];
++        size_t bytes;
++        const char * error = fn(q->ne[0], q->ne[1], nk, q->ne[2], k->ne[2], scale,
++            views, static_cast<float *>(dst->data), &bytes, ns);
++        *completed = error == nullptr;
++        if (std::getenv("LLAMA_KEPLER_VISION_PROFILE")) {
++            GGML_LOG_INFO("connected attention: %s q=%lld kv=%d heads=%lld/%lld scratch=%zu "
++                "H2D=%llu/%llu D2H=%llu/%llu ms=%.3f/%.3f/%.3f\n",
++                error ? error : "CUDA", (long long)q->ne[1], nk, (long long)q->ne[2], (long long)k->ne[2],
++                bytes, (unsigned long long)ns[3], (unsigned long long)ns[4], (unsigned long long)ns[5],
++                (unsigned long long)ns[6], ns[0]/1e6, ns[1]/1e6, ns[2]/1e6);
++        }
++    }
++    ggml_barrier(params->threadpool);
++    const bool result = *completed;
++    ggml_barrier(params->threadpool);
++    return result;
++}
++}
++#endif
++
+ void ggml_compute_forward_flash_attn_ext(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
++#if defined(__linux__)
++    if (kepler_connected_attention(params, dst)) return;
++#endif
+     switch (dst->op_params[3]) {
+         case GGML_PREC_DEFAULT:
+         case GGML_PREC_F32:

@@ -1,0 +1,93 @@
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -10,12 +10,15 @@
+ 
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
+ 
++#ifdef __linux__
++#include <dlfcn.h>
++#endif
+ #include <assert.h>
+ #include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -2143,12 +2146,39 @@
+                     return GGML_STATUS_FAILED;
+                 }
+             }
+         }
+     }
+ 
++    using placement_reporter = void (*)(ggml_cgraph *, bool);
++    placement_reporter report_host = nullptr;
++    bool native_present = false;
++    if (getenv("KEPLER_DEVICE_METRICS")) {
++        for (int i = 0; i < sched->n_backends; i++) {
++            native_present |= strcmp(ggml_backend_name(sched->backends[i]), "Kepler") == 0;
++        }
++        ggml_backend_reg_t reg = nullptr;
++        for (int i = 0; i < sched->n_backends; ++i) {
++            auto backend = sched->backends[i];
++            if (strcmp(ggml_backend_name(backend), "Kepler") == 0) {
++                reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++                break;
++            }
++        }
++#ifdef __linux__
++        // The registry lives in libggml. Ollama also opens libggml-base
++        // alone for discovery, so do not introduce a reverse dependency.
++        if (!reg) {
++            auto lookup = reinterpret_cast<decltype(&ggml_backend_reg_by_name)>(
++                dlsym(RTLD_DEFAULT, "ggml_backend_reg_by_name"));
++            if (lookup) reg = lookup("CUDA");
++        }
++#endif
++        if (reg) report_host = reinterpret_cast<placement_reporter>(
++            ggml_backend_reg_get_proc_address(reg, "kepler_record_host_submission"));
++    }
+     int prev_backend_id = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -2173,17 +2203,19 @@
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+             }
+         }
+ 
++        const bool count_host = report_host && strcmp(ggml_backend_name(split_backend), "Kepler") != 0;
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (count_host) report_host(&split->graph, native_present);
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+                 struct ggml_tensor * t = split->graph.nodes[j0];
+ 
+                 // check if the user needs data from this node
+@@ -2200,12 +2232,14 @@
+                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+ 
+                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
+                     return ec;
+                 }
++
++                if (count_host) report_host(&gv, native_present);
+ 
+                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+                 ggml_backend_synchronize(split_backend);
+ 
+                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                     break;

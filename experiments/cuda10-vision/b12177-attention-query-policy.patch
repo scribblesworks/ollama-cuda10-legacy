@@ -1,0 +1,71 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9642,6 +9642,19 @@
+     if (!fn) return refuse("selected CUDA attention symbol unavailable");
+     if (!params->wdata || params->wsize < 1) return refuse("runner scratch unavailable");
+     const auto * q = dst->src[0];
++    const char * query_mode = std::getenv("LLAMA_KEPLER_ATTENTION_QUERY_MODE");
++    if (query_mode && *query_mode && strcmp(query_mode, "all") != 0) {
++        const bool batch = strcmp(query_mode, "batch") == 0;
++        const bool single = strcmp(query_mode, "single") == 0;
++        if (!batch && !single) return refuse("invalid CUDA attention query mode");
++        if ((batch && q->ne[1] == 1) || (single && q->ne[1] != 1)) {
++            if (params->ith == 0 && std::getenv("LLAMA_KEPLER_VISION_PROFILE")) {
++                GGML_LOG_INFO("connected attention: CPU by query policy q=%lld mode=%s\n",
++                    (long long)q->ne[1], query_mode);
++            }
++            return false;
++        }
++    }
+     const auto * k = dst->src[1];
+     const auto * v = dst->src[2];
+     const auto * mask = dst->src[3];
+@@ -9649,17 +9662,39 @@
+     memcpy(&scale, dst->op_params, sizeof(float));
+     memcpy(&max_bias, dst->op_params + 1, sizeof(float));
+     memcpy(&softcap, dst->op_params + 2, sizeof(float));
++    if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1)
++        return refuse("multiple sequence planes require native KV integration");
+     if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+-        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->ne[0] != k->ne[0] ||
+-        q->ne[0] != v->ne[0] || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] ||
+-        q->nb[0] != sizeof(float) || k->nb[0] != 2 || v->nb[0] != 2 ||
+-        !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32 ||
+-        dst->src[4] || dst->src[5] || max_bias != 0 || softcap != 0 ||
+-        (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 ||
+-                  mask->ne[2] != 1 || mask->ne[3] != 1))) return refuse("unsupported dtype, sequence, layout or attention option");
++        dst->type != GGML_TYPE_F32)
++        return refuse("CUDA attention requires F32 Q/output and FP16 K/V");
++    if (q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] ||
++        k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2])
++        return refuse("unequal Q/K/V widths or K/V head and row counts");
++    if (q->nb[0] != sizeof(float) || k->nb[0] != 2 || v->nb[0] != 2 || !ggml_is_contiguous(dst))
++        return refuse("unsupported element stride or output layout");
++    if (dst->src[4] || dst->src[5] || max_bias != 0 || softcap != 0)
++        return refuse("attention sinks, indexed rows, ALiBi or softcap are unsupported");
++    if (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 || mask->ne[2] != 1 ||
++                 mask->ne[3] != 1 || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1]))
++        return refuse("requires a shared FP16 mask covering the complete QK rectangle");
++    int nk = k->ne[1];
+     const int max_kv = dst->op_params[4];
+-    const int nk = max_kv > 0 ? std::min<int64_t>(max_kv, k->ne[1]) : k->ne[1];
+-    if (mask && (mask->ne[0] < nk || mask->ne[1] < q->ne[1])) return refuse("attention mask shorter than query or KV");
++    // The runner's live-prefix hint does not override additive mask semantics.
++    if (mask && max_kv > 0 && max_kv < nk) {
++        bool masked_tail = true;
++        for (int64_t row = 0; row < q->ne[1] && masked_tail; ++row) {
++            const auto * data = reinterpret_cast<const char *>(mask->data) + row*mask->nb[1];
++            for (int col = max_kv; col < nk; ++col) {
++                uint16_t bits;
++                memcpy(&bits, data + col*mask->nb[0], sizeof(bits));
++                if (bits != 0xfc00) {
++                    masked_tail = false;
++                    break;
++                }
++            }
++        }
++        if (masked_tail) nk = max_kv;
++    }
+     auto * completed = static_cast<unsigned char *>(params->wdata);
+     if (params->ith == 0) {
+         const kepler_attention_view views[] = {

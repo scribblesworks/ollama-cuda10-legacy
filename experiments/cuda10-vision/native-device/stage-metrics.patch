@@ -1,0 +1,78 @@
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -404,6 +404,10 @@
+     if (!result) {
+         int nx, ny, nc;
++        const int64_t decode_start = ggml_time_us();
+         auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
+         if (data) {
++            if (std::getenv("KEPLER_DEVICE_METRICS")) {
++                LOG_INF("image decode: %dx%d %.3f ms CPU\n", nx, ny, (ggml_time_us() - decode_start)/1000.0);
++            }
+             result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+             mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1617,7 +1617,12 @@
+ 
+                 // preprocess image
++                const int64_t preprocess_start = ggml_time_us();
+                 mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
+                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
+                     : ctx->image_preproc->preprocess(img_u8);
++
++                if (std::getenv("KEPLER_DEVICE_METRICS")) {
++                    LOG_INF("image resize and preprocessing: %.3f ms elapsed\n", (ggml_time_us() - preprocess_start)/1000.0);
++                }
+ 
+                 // move entries and grid dimensions to the "global" preproc_out
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
+ #include "server-context.h"
++#include "ggml-backend.h"
+ #include <atomic>
+ #include <thread>
+@@ -45,4 +46,14 @@
+ 
+ constexpr int HTTP_POLLING_SECONDS = 1;
++
++static void report_kepler(const char * stage) {
++    if (!std::getenv("KEPLER_DEVICE_METRICS")) return;
++    auto reg = ggml_backend_reg_by_name("CUDA");
++    if (!reg) return;
++    auto report = reinterpret_cast<void (*)(const char *)>(
++        ggml_backend_reg_get_proc_address(reg, "kepler_report_cumulative"));
++    if (report) report(stage);
++}
++
+ 
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+@@ -752,4 +763,5 @@
+ 
+     void print_timings() const {
++        report_kepler("request-end");
+         const double t_prompt_total = stats.t_prompt_ms();
+         const double t_gen_total    = stats.t_gen_ms();
+@@ -897,8 +909,10 @@
+     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
+ 
++    report_kepler("vision-start");
+     const int64_t vision_start = ggml_time_us();
+     res = mtmd_batch_encode(mbatch.get());
+     SLT_INF(slot, "vision encode time = %.2f ms (included in prompt processing)\n",
+             (ggml_time_us() - vision_start) / 1000.0);
++    report_kepler("vision-end");
+     if (res != 0) {
+         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+@@ -4893,5 +4907,10 @@
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
++                const bool profile = std::getenv("KEPLER_SAMPLE_TIMING") != nullptr;
++                const int64_t start = profile ? ggml_time_us() : 0;
++                if (profile) llama_synchronize(slot.ctx_tgt);
++                const int64_t ready = profile ? ggml_time_us() : 0;
+                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                if (profile) SLT_INF(slot, "sampling: logits wait %.3f ms, sampler %.3f ms\n", (ready-start)/1000.0, (ggml_time_us()-ready)/1000.0);
+             }
+ 

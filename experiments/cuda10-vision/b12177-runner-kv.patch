@@ -1,0 +1,87 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9600,25 +9600,47 @@
+ using kepler_attention_fn = const char * (*)(int, int, int, int, int, float,
+     const kepler_attention_view *, float *, size_t *, uint64_t *);
+ 
+-kepler_attention_fn kepler_attention_bridge() {
+-    static const auto fn = []() -> kepler_attention_fn {
++struct kepler_attention_symbols {
++    kepler_attention_fn scalar = nullptr;
++    kepler_attention_fn tiled = nullptr;
++    kepler_attention_fn mirror = nullptr;
++};
++
++const kepler_attention_symbols & kepler_attention_bridge() {
++    static const auto symbols = [] {
++        kepler_attention_symbols loaded;
+         const char * path = std::getenv("LLAMA_KEPLER_ATTENTION_LIBRARY");
+-        if (!path || !*path) return nullptr;
++        if (!path || !*path) return loaded;
+         void * library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+-        if (!library) return nullptr;
+-        const char * tiled = std::getenv("LLAMA_KEPLER_ATTENTION_TILED");
+-        const char * symbol_name = tiled && strcmp(tiled, "1") == 0
+-            ? "kepler_attention_tiled_v1" : "kepler_attention_v1";
+-        auto symbol = reinterpret_cast<kepler_attention_fn>(dlsym(library, symbol_name));
+-        if (!symbol) dlclose(library);
+-        return symbol;
++        if (!library) return loaded;
++        loaded.scalar = reinterpret_cast<kepler_attention_fn>(dlsym(library, "kepler_attention_v1"));
++        loaded.tiled = reinterpret_cast<kepler_attention_fn>(dlsym(library, "kepler_attention_tiled_v1"));
++        loaded.mirror = reinterpret_cast<kepler_attention_fn>(dlsym(library, "kepler_attention_mirror_v1"));
++        return loaded;
+     }();
+-    return fn;
++    return symbols;
+ }
+ 
+ bool kepler_connected_attention(const ggml_compute_params * params, ggml_tensor * dst) {
+-    const auto fn = kepler_attention_bridge();
+-    if (!fn || !params->wdata || params->wsize < 1) return false;
++    const char * library = std::getenv("LLAMA_KEPLER_ATTENTION_LIBRARY");
++    if (!library || !*library) return false;
++    const bool masked = dst->src[3] != nullptr;
++    const char * scope = std::getenv("LLAMA_KEPLER_ATTENTION_SCOPE");
++    if (scope && strcmp(scope, "masked") == 0 && !masked) return false;
++    const char * enforce = std::getenv("LLAMA_KEPLER_ATTENTION_STRICT");
++    const bool strict = enforce && strcmp(enforce, "1") == 0;
++    const auto refuse = [&](const char * reason) {
++        if (strict && params->ith == 0) GGML_ABORT("strict CUDA attention: %s", reason);
++        if (params->ith == 0) GGML_LOG_INFO("connected attention: CPU fallback: %s\n", reason);
++        return false;
++    };
++    const auto & symbols = kepler_attention_bridge();
++    const char * mirror = std::getenv("LLAMA_KEPLER_KV_MIB");
++    const char * tiled = std::getenv("LLAMA_KEPLER_ATTENTION_TILED");
++    const auto fn = masked && mirror && *mirror ? symbols.mirror
++        : tiled && strcmp(tiled, "1") == 0 ? symbols.tiled : symbols.scalar;
++    if (!fn) return refuse("selected CUDA attention symbol unavailable");
++    if (!params->wdata || params->wsize < 1) return refuse("runner scratch unavailable");
+     const auto * q = dst->src[0];
+     const auto * k = dst->src[1];
+     const auto * v = dst->src[2];
+@@ -9634,10 +9656,10 @@
+         !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32 ||
+         dst->src[4] || dst->src[5] || max_bias != 0 || softcap != 0 ||
+         (mask && (mask->type != GGML_TYPE_F16 || mask->nb[0] != 2 ||
+-                  mask->ne[2] != 1 || mask->ne[3] != 1))) return false;
++                  mask->ne[2] != 1 || mask->ne[3] != 1))) return refuse("unsupported dtype, sequence, layout or attention option");
+     const int max_kv = dst->op_params[4];
+     const int nk = max_kv > 0 ? std::min<int64_t>(max_kv, k->ne[1]) : k->ne[1];
+-    if (mask && (mask->ne[0] < nk || mask->ne[1] < q->ne[1])) return false;
++    if (mask && (mask->ne[0] < nk || mask->ne[1] < q->ne[1])) return refuse("attention mask shorter than query or KV");
+     auto * completed = static_cast<unsigned char *>(params->wdata);
+     if (params->ith == 0) {
+         const kepler_attention_view views[] = {
+@@ -9648,8 +9670,9 @@
+         size_t bytes;
+         const char * error = fn(q->ne[0], q->ne[1], nk, q->ne[2], k->ne[2], scale,
+             views, static_cast<float *>(dst->data), &bytes, ns);
++        if (error && strict) GGML_ABORT("strict CUDA attention: %s", error);
+         *completed = error == nullptr;
+-        if (std::getenv("LLAMA_KEPLER_VISION_PROFILE")) {
++        if (error || std::getenv("LLAMA_KEPLER_VISION_PROFILE")) {
+             GGML_LOG_INFO("connected attention: %s q=%lld kv=%d heads=%lld/%lld scratch=%zu "
+                 "H2D=%llu/%llu D2H=%llu/%llu ms=%.3f/%.3f/%.3f\n",
+                 error ? error : "CUDA", (long long)q->ne[1], nk, (long long)q->ne[2], (long long)k->ne[2],

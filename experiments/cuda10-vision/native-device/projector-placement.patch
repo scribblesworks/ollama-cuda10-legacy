@@ -1,0 +1,135 @@
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -164,6 +164,7 @@
+     ggml_tensor * (*build_resident_ffn)(ggml_backend_t, ggml_context *, ggml_tensor *,
+         ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *) = nullptr;
+     ggml_backend_buffer_ptr buf;
++    ggml_backend_buffer_ptr host_weights;
+ 
+ 
+     int max_nodes = 8192;
+@@ -4784,8 +4785,103 @@
+ 
+             // alloc memory and offload data
+             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+-            ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            const char * allowance = std::getenv("KEPLER_PROJECTOR_WEIGHT_MIB");
++            if (allowance && std::string(ggml_backend_name(ctx_clip.backend)) == "Kepler") {
++                char * end = nullptr;
++                const unsigned long limit = std::strtoul(allowance, &end, 10);
++                if (!*allowance || *end || limit > 2048) {
++                    throw std::runtime_error("invalid KEPLER_PROJECTOR_WEIGHT_MIB (0..2048)");
++                }
++                auto dev = ggml_backend_get_device(ctx_clip.backend);
++                size_t available, total;
++                ggml_backend_dev_memory(dev, &available, &total);
++                // The device allocator enforces the global live limit on every
++                // allocation. The weight sub-limit leaves room for scratch/KV.
++                size_t left = std::min(available, size_t(limit) << 20);
++                std::vector<ggml_tensor *> gpu, host;
++                const size_t align = ggml_backend_buft_get_alignment(buft);
++                const char * policy = std::getenv("KEPLER_PROJECTOR_PLACEMENT");
++                if (policy && std::strcmp(policy, "blocks") && std::strcmp(policy, "individual")) {
++                    throw std::runtime_error("unknown KEPLER_PROJECTOR_PLACEMENT");
++                }
++                if (policy && !std::strcmp(policy, "blocks")) {
++                    // Keep every weight of a numbered GGUF encoder block together.
++                    // A mix of CPU and device weights in one block can move its
++                    // activations between backends several times per image.
++                    using group = std::vector<ggml_tensor *>;
++                    std::map<std::pair<std::string, unsigned long>, group> blocks;
++                    group outside;
++                    for (auto * meta : tensors_to_load) {
++                        auto * tensor = ggml_get_tensor(ctx_clip.ctx_data.get(), meta->name);
++                        const char * marker = std::strstr(meta->name, ".blk.");
++                        char * end = nullptr;
++                        const char * number = marker ? marker + 5 : "";
++                        const unsigned long index = std::strtoul(number, &end, 10);
++                        if (*number >= '0' && *number <= '9' && *end == '.') {
++                            blocks[{std::string(meta->name, size_t(marker - meta->name)), index}].push_back(tensor);
++                        } else {
++                            outside.push_back(tensor);
++                        }
++                    }
++                    auto place = [&](const group & tensors) {
++                        size_t remaining = left;
++                        for (auto * tensor : tensors) {
++                            size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, tensor), align);
++                            if (bytes > remaining) {
++                                host.insert(host.end(), tensors.begin(), tensors.end());
++                                return false;
++                            }
++                            remaining -= bytes;
++                        }
++                        left = remaining;
++                        gpu.insert(gpu.end(), tensors.begin(), tensors.end());
++                        return true;
++                    };
++                    size_t admitted = 0;
++                    for (const auto & block : blocks) {
++                        if (place(block.second)) ++admitted;
++                    }
++                    place(outside);
++                    LOG_INF("%s: coherent projector placement admitted %zu/%zu whole encoder blocks\n",
++                            __func__, admitted, blocks.size());
++                } else {
++                    for (auto * meta : tensors_to_load) {
++                        auto * tensor = ggml_get_tensor(ctx_clip.ctx_data.get(), meta->name);
++                        const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, tensor), align);
++                        if (bytes <= left) { gpu.push_back(tensor); left -= bytes; }
++                        else { host.push_back(tensor); }
++                    }
++                }
++                if (!gpu.empty()) {
++                    ctx_clip.buf.reset(ggml_backend_buft_alloc_buffer_n(buft, gpu.data(), int(gpu.size())));
++                    if (!ctx_clip.buf) {
++                        // This backend allocates one contiguous buffer before
++                        // binding any of these immutable, non-view tensors.
++                        for (auto * tensor : gpu) {
++                            if (tensor->buffer || tensor->data) throw std::runtime_error("partial projector allocation");
++                        }
++                        LOG_WRN("%s: device weight allocation refused; retaining projector weights on CPU\n", __func__);
++                        host.insert(host.end(), gpu.begin(), gpu.end());
++                        gpu.clear();
++                    }
++                }
++                if (!host.empty()) {
++                    auto cpu = ggml_backend_get_default_buffer_type(ctx_clip.backend_cpu);
++                    ctx_clip.host_weights.reset(ggml_backend_buft_alloc_buffer_n(cpu, host.data(), int(host.size())));
++                    if (!ctx_clip.host_weights) throw std::runtime_error("host projector weight allocation failed");
++                    ggml_backend_buffer_set_usage(ctx_clip.host_weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++                }
++                ctx_clip.mem_usage.clear();
++                for (auto * tensor : gpu) ctx_clip.mem_usage[dev] += ggml_nbytes(tensor);
++                for (auto * tensor : host) ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend_cpu)] += ggml_nbytes(tensor);
++                LOG_INF("%s: projector weights requested <= %lu MiB: Kepler %zu tensors, %zu bytes; CPU %zu tensors, %zu bytes\n",
++                        __func__, limit, gpu.size(), ctx_clip.mem_usage[dev], host.size(),
++                        ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend_cpu)]);
++            } else {
++                ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
++                if (!ctx_clip.buf) throw std::runtime_error("projector weight allocation failed");
++            }
++            if (ctx_clip.buf) ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!ctx_clip.no_alloc) {
+                 size_t data_loaded = 0;
+@@ -4795,6 +4891,7 @@
+                     auto it_off = tensor_offset.find(t->name);
+                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+                     const size_t offset = it_off->second;
++                    buft = ggml_backend_buffer_get_type(cur->buffer);
+                     if (llama_ollama_compat::maybe_load_tensor(cur, fname.c_str(), offset, buft)) continue;
+                     fin.seekg(offset, std::ios::beg);
+                     if (!fin) {
+@@ -4949,7 +5046,9 @@
+     // only initialize backend buffers, but do not allocate them yet
+     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
+         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
+-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
++        if (!ggml_backend_sched_reserve(ctx_clip.sched.get(), gf)) {
++            throw std::runtime_error("projector graph workspace reservation failed");
++        }
+ 
+         ctx_clip.mem_compute.clear();
+         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {

@@ -1,82 +1,73 @@
 # Ollama for CUDA 10.2
 
-Run Ollama on older NVIDIA GPUs using a llama.cpp runner built with CUDA 10.2. The image pairs Ollama v0.40.16 with a pinned llama.cpp revision, a legacy CUDA patch, and a dense Qwen3 backport. A small adapter connects the current Ollama API to the older runner.
-
-## How it fits together
+Build Ollama v0.40.16 and the b12177 llama.cpp runner from this directory. Both image targets support text and image requests through the Ollama API. The default bridge uses CUDA for eligible vision and text matrix products. The native target can also keep supported graph regions and KV buffers on the GPU. Hardware qualification covers Linux x86-64, compute capability 3.0 and NVIDIA driver 470.256.02.
 
 ```text
-       Ollama CLI or API client
-                  |
-                  | HTTP on 127.0.0.1:11434 by default
-                  v
-  +----------------------------------------------+
-  | Docker container                             |
-  |                                              |
-  | Ollama server <------> model volume          |
-  |       |                                      |
-  |       v                                      |
-  | Runner adapter (CLI and device discovery)    |
-  |       |                                      |
-  |       v                                      |
-  | Patched llama.cpp (Qwen3 + legacy CUDA)      |
-  |       |                                      |
-  |       v                                      |
-  | CUDA 10.2 runtime + cuBLAS                    |
-  +-------|--------------------------------------+
-          | GPU access via NVIDIA Container Toolkit (CDI)
-          v
-     Host NVIDIA driver
-          |
-          v
-       NVIDIA GPU
+Ollama client -> Ollama HTTP API -> llama.cpp text runner + vision projector
+                                        |
+                                bridge or native ggml backend
+                                        |
+                                CUDA 10.2 -> NVIDIA GPU
 ```
-
-At build time, `CUDA_ARCH` selects the GPU target for llama.cpp. At startup, `NVIDIA_CDI_DEVICE` selects which physical GPU the container can access.
-
-## Requirements
-
-- Linux x86-64, Docker with Compose and CDI support, and NVIDIA Container Toolkit. Use a host driver that supports both your GPU and CUDA 10.2. The compiler and CUDA user-space libraries are installed inside the build image.
-- One GPU exposed to the container. Set `CUDA_ARCH` to its compute capability without the dot, such as `30` for CC 3.0. The default is `30`. The build accepts CUDA 10.2's `30`, `32`, `35`, `37`, `50`, `52`, `53`, `60`, `61`, `62`, `70`, `72`, and `75` targets. Hardware validation is limited to CC 3.0.
-- A CDI device from `nvidia-ctk cdi list`. See the [NVIDIA CDI setup guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html).
 
 ## Build and run
 
-```bash
-cp .env.example .env
-# Set CUDA_ARCH and NVIDIA_CDI_DEVICE to match your GPU.
-./build.sh
-docker compose up -d
-docker compose exec -e OLLAMA_HOST=127.0.0.1:11434 ollama ollama pull qwen3:0.6b
+Install Docker with Compose and configure the host GPU for CDI. Run these commands from the repository root with Docker access. The build downloads pinned dependencies. The standalone Compose service binds to loopback and mounts its model volume at /root/.ollama.
+
+```sh
+./build.sh                 # ollama-cuda:latest, bridge
+./build.sh native          # ollama-cuda:native, separate local tag
+docker compose up -d ollama
 ```
 
-Compose serves the native Ollama API on loopback port 11434 by default. Set `OLLAMA_PORT` in `.env` if you already run Ollama locally.
+Set OLLAMA_PORT to a free host port before starting a separate instance. The default is 11434. Set NVIDIA_CDI_DEVICE to the CDI selector for your card. For native serving, use `OLLAMA_CUDA_BACKEND=native OLLAMA_CUDA_IMAGE=ollama-cuda:native docker compose up -d ollama`. An explicit image name takes precedence over the default tag. Existing OLLAMA_LEGACY_IMAGE values are accepted as image-name overrides. The previous text adapter's LEGACY_CUDA_GPU_LAYERS setting applies only to the older runner. The native backend uses the new runner's memory-aware placement. The bridge uses a staged matrix budget and persistent weight cache. Both targets compile for sm_30.
 
-```bash
-curl -fsS http://127.0.0.1:11434/api/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3:0.6b","prompt":"2 + 2 =","raw":true,"stream":false,"options":{"num_predict":2,"temperature":0}}'
-docker compose logs ollama
+## Native validation
+
+```sh
+id=$(sudo -n docker image inspect --format '{{.Id}}' ollama-cuda:native)
 ```
 
-The CUDA 10.2 text runner selects how many layers to offload from the free VRAM it sees at model startup. It estimates the size of the last layers and their F16 KV cache, and reserves memory for the requested context and batch. Automatic fit covers single-file Llama, Qwen2, and Qwen3 text GGUFs. It selects CPU when it cannot estimate safely or no layer fits. The estimate cannot reserve memory against other processes. If a later allocation fails, reduce the context or request `num_gpu: 0` to use the CPU.
+The standalone service defaults to context 4096, as used for the GLM-OCR qualification. Keep an explicit OLLAMA_CONTEXT_LENGTH setting to select another context. The hardware results in validation/QUALIFICATION.md apply to the earlier frozen image. Rebuild and test the selected root target before deploying it. Historical text-only measurements are in [the earlier validation report](docs/legacy-text-validation.md).
 
-For tests, set `LEGACY_CUDA_GPU_LAYERS` to a nonnegative integer or pass the Ollama request option `num_gpu`. The request takes priority. An explicit positive count bypasses the fit estimate. Compare the wrapper's requested and selected counts with the runner's actual `offloaded N/M layers to GPU` line. The legacy runner rejects vision projectors. The separate CUDA vision experiment keeps text on CPU and checks VRAM for each projector matrix independently.
+Use a new directory for each test run. The device suite checks model-cache operations against a separate CPU reference, runs connected GPU graphs, injects allocation failures, and checks cleanup. It does not test subtitle fidelity.
 
-Ollama runs as root inside the container and uses `/root/.ollama` for state and models, as in the official image. `docker compose down` stops the service and retains the volume.
-
-If you use a separate Compose file with the previous image, mount the same volume or host directory at `/root/.ollama` instead of `/var/lib/ollama`. Remove any old `HOME`, `OLLAMA_MODELS`, or `user: "65534:65534"` overrides. The existing top-level `models/` directory will be picked up at the new mount point.
-
-## Test and limitations
-
-`tests/test-container.sh` starts a temporary container on port 11436 with its own model storage. It tests Qwen2.5 chat and Qwen3 completion, both with and without streaming. It samples GPU memory using `nvidia-smi`. Run it with the same image and CDI device selection as your build. For a host with other GPU workloads, leave enough free VRAM or run the tests between workloads.
-
-```bash
-NVIDIA_CDI_DEVICE=nvidia.com/gpu=0 ./tests/test-container.sh
+```sh
+out=$(mktemp -d)
+curl -fL --retry 2 -o "$out/stories.gguf" \
+  https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M-q4_0.gguf
+printf '%s  %s\n' 66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739 "$out/stories.gguf" | sha256sum -c -
+bash validation/check-discovery.sh "$id" "$out/discovery.log"
+bash validation/check-suite.sh "$id" "$out/stories.gguf" "$out/device"
 ```
 
-The runner was validated with Qwen2.5 1.5B and dense Qwen3 0.6B. Qwen3 MoE, Qwen3.5, tool calling, and general chat quality have not been validated. See [VALIDATION.md](VALIDATION.md) for the pinned revisions, results, and CUDA 10.2 constraints.
+See [qualification results](validation/QUALIFICATION.md) for the full-runner and production-prompt results. The deployment-specific tests require local model manifests, subtitle captures and prompts. The source export excludes these inputs. Upstream notices accompany the components they cover. The project owner has left the license for the project's own source undecided.
 
-The repository includes source patches and build scripts. The build fetches Ollama's published executable and NVIDIA CUDA packages. See [llama.cpp's license](LICENSE.llama.cpp) and [Ollama's license](LICENSE.ollama) for the upstream components.
+Run the numerical contracts separately after the device suite generates its expanded reference file.
+
+```sh
+bash validation/check-contracts.sh "$id" "$out/stories.gguf" "$out/device/reference-f32.gguf" "$out/contracts"
+```
+
+Inspect the three entries in `contracts/status` and their per-contract reports. A packed CPU invariant can fail even when the CUDA-to-CPU comparisons pass. The status file records the raw test exit and the independent contract grade. The script returns failure if a required contract fails. The export includes no trained weights.
+
+The native image normally consumes FP32 activations. For the packed-CPU comparison on the reference host, set both `KEPLER_Q8_ACTIVATIONS=1` and `KEPLER_CPU_KV_ROUNDING=1` in the candidate container. This selects the pinned AVX small-row projection order, FP32 activation handling for eligible large BLAS matrices, and the tested KV rounding behavior. The policy was tested with the pinned CPU library and processor capabilities. A different CPU backend can make different dispatch decisions. These variables apply to the ggml plugin. They do not select the bridge.
+
+Set `KEPLER_STRICT_PREFIX` to the name prefix of an actual compute node to reject host placement in that region before a split modifies KV. Confirm the named nodes appear in the request trace and that the native backend reports successful completions. Matching no nodes proves nothing. Full-device allocation can be refused by the shared VRAM policy.
+
+### Shift invariance and decode cost
+
+The original packed CPU path remains the reference for the 2.5% compatibility gate. The independent 0.5% shift gate applies only to explicit FP32 decode. The harness records raw failures from the original mode alongside the qualification outcomes. Use the same settings before and after shifting each sequence.
+
+```sh
+mkdir "$out/shifts"
+bash validation/check-shifts.sh "$id" "$out/stories.gguf" "$out/shifts" shift-grid
+python3 validation/report-shift-grid.py "$out/shifts"
+bash validation/check-shifts.sh "$id" "$out/stories.gguf" "$out/shifts" decode-cost
+python3 validation/report-shift-grid.py "$out/shifts" --cost
+```
+
+For the strict CPU shift profile, the pinned BLAS backend uses `LLAMA_KEPLER_EXPERIMENTAL_DECODE=1` to expand eligible packed weights for one-row FP32 matrix products. For the strict native CUDA profile, set that same flag together with `KEPLER_DEVICE_BLAS=1`, `KEPLER_Q8_ACTIVATIONS=1` and `KEPLER_CPU_KV_ROUNDING=1`. CUDA keeps the packed reference projection policy for small batches and uses FP32 activations for eligible decode projections. Both profiles keep the same packed GGUF and default KV storage. The diagnostics verify CPU single-row BLAS placement and completed native FP32 decode projections. The cost runs disable scheduler tracing and use seven warmed samples of 32 serial decode steps after one warmup. Each timed step includes consumption of the output logits. These measurements describe this fixture and exclude model loading.
 
 ## Acknowledgments
 

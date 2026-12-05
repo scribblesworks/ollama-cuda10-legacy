@@ -1,0 +1,21 @@
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -4836,8 +4836,17 @@
+                 if (!ctx_clip.buf) throw std::runtime_error("projector weight allocation failed");
+             }
+             if (ctx_clip.buf) ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+-            // read the weight from file
++            // Report real allocations only; size-only probes own no resident weights.
+             if (!ctx_clip.no_alloc) {
++                const char * component = ctx_clip.model.modality == CLIP_MODALITY_VISION ? "vision_weights"
++                                       : ctx_clip.model.modality == CLIP_MODALITY_AUDIO ? "audio_weights" : "gen_audio_weights";
++                for (auto * buffer : {ctx_clip.buf.get(), ctx_clip.host_weights.get()}) {
++                    if (buffer) {
++                        LOG_INF("%s: %s projector buffer size = %.6f MiB\n", component,
++                                ggml_backend_buffer_name(buffer), ggml_backend_buffer_get_size(buffer) / 1048576.0);
++                    }
++                }
++                // Read the weight data after allocation.
+                 size_t data_loaded = 0;
+                 for (auto & t : tensors_to_load) {
+                     ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);

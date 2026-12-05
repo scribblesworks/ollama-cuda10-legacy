@@ -1,0 +1,12 @@
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1166,6 +1166,9 @@
+     for (auto * dev : devices) {
+         size_t free, total;
+         ggml_backend_dev_memory(dev, &free, &total);
++        // Ollama indexes visible hardware from these lines. A CPU BLAS
++        // accelerator has no device memory or CUDA-visible ordinal.
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && total == 0) continue;
+         printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+     }
+ }

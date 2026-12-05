@@ -1,0 +1,79 @@
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -1,11 +1,31 @@
+ #include "mtmd-image.h"
+ 
++#include "ggml-backend.h"
++#include <cstdlib>
++#include <cstring>
++#include <cstdio>
+ #include <algorithm>
+ #include <cmath>
+ #include <vector>
+ 
+ void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
+     clip_image_f32 dst;
++    const char *policy=std::getenv("KEPLER_RGB_NORMALIZE");
++    if (normalized && !img.is_placeholder() && policy && std::strcmp(policy,"1")==0) {
++        auto reg=ggml_backend_reg_by_name("CUDA");
++        using normalize_fn=bool (*)(const uint8_t *,float *,size_t,const float *,const float *);
++        auto fn=reg ? reinterpret_cast<normalize_fn>(ggml_backend_reg_get_proc_address(reg,"kepler_normalize_rgb_u8")) : nullptr;
++        if (fn) {
++            if (dst.from_normalized_u8(img,hparams.image_mean,hparams.image_std,fn)) {
++                if (std::getenv("KEPLER_DEVICE_METRICS"))
++                    std::fprintf(stderr,"Kepler RGB conversion and normalization completed: %zu elements\n",img.n_elements());
++                entries.push_back(std::move(dst));
++                return;
++            }
++        }
++        std::fprintf(stderr,"Kepler RGB conversion and normalization using CPU: %s\n",
++                     fn ? "device allocation or execution failed" : "native backend unavailable");
++    }
+     dst.from_u8(img);
+     if (normalized) {
+         dst.normalize(hparams.image_mean, hparams.image_std);
+--- a/tools/mtmd/clip-impl.h
++++ b/tools/mtmd/clip-impl.h
+@@ -863,6 +863,12 @@
+         buf = new_buf;
+     }
+ 
++    bool from_normalized_u8(const clip_image_u8 &img,const float *mean,const float *deviation,
++                            bool (*convert)(const uint8_t *,float *,size_t,const float *,const float *)) {
++        set_size(img.get_size(),false,false);
++        return convert(img.get_ro_buf().data(),buf.data(),buf.size(),mean,deviation);
++    }
++
+     void from_u8(const clip_image_u8 & img) {
+         auto size = img.get_size();
+         nx_ = size.width;
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -491,6 +491,27 @@
+ 
+         // Perform two-pass resampling
+         const uint8_t * src = img.get_ro_buf().data();
++        const char *policy=std::getenv("KEPLER_RGB_RESIZE");
++        if ((need_horizontal || need_vertical) && policy && std::strcmp(policy,"1")==0) {
++            using resize_fn=bool (*)(const uint8_t *,uint8_t *,int,int,int,int,
++                                     int,const int *,const int32_t *,int,const int *,const int32_t *);
++            auto reg=ggml_backend_reg_by_name("CUDA");
++            auto fn=reg ? reinterpret_cast<resize_fn>(ggml_backend_reg_get_proc_address(reg,"kepler_resize_rgb_u8")) : nullptr;
++            if (fn) {
++                std::vector<uint8_t> output(size_t(target_width)*target_height*3);
++                if (fn(src,output.data(),src_width,src_height,target_width,target_height,
++                       ksize_horiz,bounds_horiz.data(),weights_horiz.data(),ksize_vert,bounds_vert.data(),weights_vert.data())) {
++                    dst.set_size({target_width,target_height},false);
++                    dst.cpy_buf(output);
++                    if (std::getenv("KEPLER_DEVICE_METRICS"))
++                        std::fprintf(stderr,"Kepler RGB resampling completed: %dx%d to %dx%d\n",
++                                     src_width,src_height,target_width,target_height);
++                    return true;
++                }
++            }
++            std::fprintf(stderr,"Kepler RGB resampling using CPU: %s\n",
++                         fn ? "device allocation or execution failed" : "native backend unavailable");
++        }
+         if (need_horizontal && need_vertical) {
+             auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
+             dst.set_size({target_width, target_height}, false);

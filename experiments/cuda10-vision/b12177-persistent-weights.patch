@@ -1,0 +1,134 @@
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -30,6 +30,13 @@
+     bool cuda_text = false;
+     void * cuda_library = nullptr;
+     cuda_sgemm_t cuda_sgemm = nullptr;
++    using cached_sgemm_t = const char * (*)(int, int, int, const float *, const float *, float *,
++        size_t *, uint64_t *, void *, const void *, size_t *, size_t *);
++    cached_sgemm_t cached_sgemm = nullptr;
++    void (*destroy_cache)(void *) = nullptr;
++    void * weight_cache = nullptr;
++    size_t weight_cache_bytes = 0;
++    size_t weight_cache_hits = 0;
+     using cuda_ffn_t = const char * (*)(int, int, int, int, const float *, const float *, const float *,
+         const float *, const float *, const float *, float *, size_t *, uint64_t *);
+     cuda_ffn_t cuda_ffn = nullptr;
+@@ -42,6 +49,9 @@
+     std::string cuda_last_fallback;
+ 
+     ~ggml_backend_blas_context() {
++        if (weight_cache) {
++            destroy_cache(weight_cache);
++        }
+         if (cuda_library) {
+             dlclose(cuda_library);
+         }
+@@ -166,7 +176,17 @@
+             if (ctx->cuda_sgemm) {
+                 size_t staging = 0;
+                 uint64_t ns[7]{};
+-                const char * reason = ctx->cuda_sgemm(ne1, ne01, ne10, y, x, d, &staging, ns);
++                // Only persistent model buffers qualify. Graph scratch, KV
++                // cache views and other mutable tensors must never be cached.
++                const bool immutable = src0->buffer && !src0->view_src &&
++                    ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++                const void * key = (const char *) src0->data + i02*nb02 + i03*nb03;
++                size_t hit = 0;
++                const char * reason = ctx->weight_cache && immutable
++                    ? ctx->cached_sgemm(ne1, ne01, ne10, y, x, d, &staging, ns,
++                        ctx->weight_cache, key, &ctx->weight_cache_bytes, &hit)
++                    : ctx->cuda_sgemm(ne1, ne01, ne10, y, x, d, &staging, ns);
++                ctx->weight_cache_hits += hit;
+                 for (size_t i = 0; i < 7; ++i) {
+                     ctx->cuda_ns[i] += ns[i];
+                 }
+@@ -265,8 +285,10 @@
+ static enum ggml_status ggml_backend_blas_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend->context;
+ 
++    const size_t cache_bytes = ctx->weight_cache_bytes;
+     const size_t calls = ctx->cuda_calls;
+     const size_t fallbacks = ctx->cuda_fallbacks;
++    size_t single_row_calls = 0;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         struct ggml_tensor * node = cgraph->nodes[i];
+ 
+@@ -276,7 +298,13 @@
+ 
+         switch (node->op) {
+             case GGML_OP_MUL_MAT:
+-                ggml_backend_blas_mul_mat(ctx, node);
++                {
++                    const size_t before = ctx->cuda_calls;
++                    ggml_backend_blas_mul_mat(ctx, node);
++                    if (node->ne[1] == 1) {
++                        single_row_calls += ctx->cuda_calls - before;
++                    }
++                }
+                 break;
+ 
+             case GGML_OP_OUT_PROD:
+@@ -296,10 +324,14 @@
+     }
+ 
+     if (ctx->cuda_text && (ctx->cuda_calls != calls || ctx->cuda_fallbacks != fallbacks)) {
+-        GGML_LOG_INFO("text BLAS: CUDA10 SGEMM planes=%zu, CPU SGEMM fallback planes=%zu; last fallback=%s\n",
+-                ctx->cuda_calls - calls, ctx->cuda_fallbacks - fallbacks,
++        GGML_LOG_INFO("text BLAS: CUDA10 SGEMM planes=%zu, CPU SGEMM fallback planes=%zu; single-row CUDA planes=%zu; last fallback=%s\n",
++                ctx->cuda_calls - calls, ctx->cuda_fallbacks - fallbacks, single_row_calls,
+                 ctx->cuda_fallbacks == fallbacks ? "none" : ctx->cuda_last_fallback.c_str());
+     }
++    if (ctx->cuda_text && ctx->weight_cache_bytes != cache_bytes) {
++        GGML_LOG_INFO("text CUDA10 persistent weight bytes=%zu, cumulative hits=%zu\n",
++            ctx->weight_cache_bytes, ctx->weight_cache_hits);
++    }
+     return GGML_STATUS_SUCCESS;
+ 
+     GGML_UNUSED(backend);
+@@ -472,6 +504,10 @@
+ 
+             // TODO: find the optimal value
+             const int64_t min_batch = 32;
++            const char * decode = std::getenv("LLAMA_KEPLER_EXPERIMENTAL_DECODE");
++            const bool single_row = ne1 == 1 && decode && std::strcmp(decode, "1") == 0 &&
++                src0->buffer && !src0->view_src &&
++                ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+ 
+             // default back to CPU fast path
+             // see: https://github.com/ggml-org/llama.cpp/issues/25565
+@@ -482,7 +518,7 @@
+             return ggml_is_contiguous(src0) &&
+                    ggml_is_contiguous(src1) &&
+                    src1->type == GGML_TYPE_F32 &&
+-                   (ne0 >= min_batch && ne1 >= min_batch && ne10 >= min_batch) &&
++                   (ne0 >= min_batch && (ne1 >= min_batch || single_row) && ne10 >= min_batch) &&
+                    (src0->type == GGML_TYPE_F32 || ggml_get_type_traits(src0->type)->to_float != NULL);
+         }
+ 
+@@ -573,6 +609,14 @@
+     ctx->cuda_text = !vision;
+     ctx->cuda_library = library;
+     ctx->cuda_sgemm = fn;
++    if (const char * setting = std::getenv("LLAMA_KEPLER_WEIGHT_CACHE_MIB"); setting && *setting) {
++        auto create = reinterpret_cast<void * (*)()>(dlsym(library, "kepler_weight_cache_create_v1"));
++        ctx->destroy_cache = reinterpret_cast<void (*)(void *)>(dlsym(library, "kepler_weight_cache_destroy_v1"));
++        ctx->cached_sgemm = reinterpret_cast<decltype(ctx->cached_sgemm)>(dlsym(library, "kepler_cached_sgemm_v1"));
++        if (create && ctx->destroy_cache && ctx->cached_sgemm) {
++            ctx->weight_cache = create();
++        }
++    }
+     const char * resident = std::getenv("LLAMA_KEPLER_VISION_RESIDENT");
+     if (vision && resident && std::strcmp(resident, "1") == 0) {
+         ctx->cuda_ffn = reinterpret_cast<ggml_backend_blas_context::cuda_ffn_t>(
+@@ -692,6 +736,10 @@
+                       (unsigned long long)ctx->cuda_ns[3], (unsigned long long)ctx->cuda_ns[4],
+                       (unsigned long long)ctx->cuda_ns[5], (unsigned long long)ctx->cuda_ns[6],
+                       ctx->resident_calls, ctx->resident_fallbacks);
++        if (ctx->weight_cache) {
++            GGML_LOG_INFO("vision CUDA10 persistent weight bytes=%zu, cumulative hits=%zu\n",
++                ctx->weight_cache_bytes, ctx->weight_cache_hits);
++        }
+         if (ctx->cuda_ns[0] || ctx->cuda_ns[1] || ctx->cuda_ns[2]) {
+             GGML_LOG_INFO("vision CUDA10 host timings: upload_ms=%.2f, sgemm_sync_ms=%.2f, download_ms=%.2f\n",
+                           ctx->cuda_ns[0] / 1e6, ctx->cuda_ns[1] / 1e6, ctx->cuda_ns[2] / 1e6);

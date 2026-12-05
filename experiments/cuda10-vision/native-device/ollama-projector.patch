@@ -1,0 +1,80 @@
+--- a/llm/llama_server.go
++++ b/llm/llama_server.go
+@@ -707,7 +707,25 @@
+ 	if launch.forceNoMMProjOffload {
+ 		return true, "startup-oom-retry"
+ 	}
++	if _, ok := launch.boundedCUDAProjectorMiB(); ok {
++		return false, ""
++	}
+ 	return shouldDisableMMProjOffload(launch.opts, launch.gpus, launch.modelLayers, launch.mmprojMemory)
++}
++
++// The native Kepler backend can split immutable projector weights and uses its
++// shared device budget for workspace. Preserve the one-time CPU retry on OOM.
++func (launch llamaServerLaunchConfig) boundedCUDAProjectorMiB() (uint64, bool) {
++	if launch.opts.NumGPU == 0 || len(launch.gpus) != 1 ||
++		launch.gpus[0].Library != "CUDA" || launch.gpus[0].ComputeMajor != 3 ||
++		os.Getenv("LLAMA_ARG_MMPROJ_OFFLOAD") != "on" {
++		return 0, false
++	}
++	limit, err := strconv.ParseUint(os.Getenv("KEPLER_PROJECTOR_WEIGHT_MIB"), 10, 32)
++	if err != nil || limit == 0 || limit > 2048 {
++		return 0, false
++	}
++	return limit, true
+ }
+ 
+ func (launch llamaServerLaunchConfig) requiresMMProjGPUOffload() bool {
+@@ -777,6 +795,9 @@
+ 		return 0, false
+ 	}
+ 
++	if _, ok := launch.boundedCUDAProjectorMiB(); ok {
++		return 0, true // Native runner reserves its measured projector weights and workspace.
++	}
+ 	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
+ 	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+ }
+--- /dev/null
++++ b/llm/kepler_projector_test.go
+@@ -0,0 +1,39 @@
++package llm
++
++import (
++	"testing"
++
++	"github.com/ollama/ollama/ml"
++)
++
++func TestBoundedKeplerProjector(t *testing.T) {
++	launch := llamaServerLaunchConfig{
++		gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, ComputeMajor: 3, FreeMemory: 1024 << 20}},
++		modelLayers: 18, projectors: []string{"p"}, mmprojMemory: 829 << 20,
++	}
++	launch.opts.NumGPU = 4
++	t.Setenv("KEPLER_PROJECTOR_WEIGHT_MIB", "256")
++	t.Setenv("LLAMA_ARG_MMPROJ_OFFLOAD", "on")
++	if off, _ := launch.mmprojOffloadDisabled(); off {
++		t.Fatal("explicit bounded placement rejected")
++	}
++	if pad, ok := launch.mmprojFitTargetMiB(); !ok || pad != 0 {
++		t.Fatalf("unexpected fit reservation %d, %t", pad, ok)
++	}
++	launch.forceNoMMProjOffload = true
++	if off, reason := launch.mmprojOffloadDisabled(); !off || reason != "startup-oom-retry" {
++		t.Fatal("OOM retry did not select CPU")
++	}
++	launch.forceNoMMProjOffload = false
++	for _, value := range []string{"", "0", "2049", "-1", "auto"} {
++		t.Setenv("KEPLER_PROJECTOR_WEIGHT_MIB", value)
++		if off, _ := launch.mmprojOffloadDisabled(); !off {
++			t.Fatalf("invalid weight cap %q enabled partial offload", value)
++		}
++	}
++	t.Setenv("KEPLER_PROJECTOR_WEIGHT_MIB", "256")
++	launch.opts.NumGPU = 0
++	if off, _ := launch.mmprojOffloadDisabled(); !off {
++		t.Fatal("explicit CPU request changed")
++	}
++}

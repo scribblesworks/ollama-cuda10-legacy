@@ -1,9 +1,10 @@
 services:
   ollama:
-    image: ${OLLAMA_LEGACY_IMAGE:-ollama-cuda10:local}
+    image: ${OLLAMA_CUDA_IMAGE:-${OLLAMA_LEGACY_IMAGE:-ollama-cuda:latest}}
     pull_policy: never
     build:
       context: .
+      target: ${OLLAMA_CUDA_BACKEND:-bridge}
       args:
         CUDA_ARCH: "${CUDA_ARCH:-30}"
     ports:
@@ -11,8 +12,7 @@ services:
     environment:
       OLLAMA_NO_CLOUD: "1"
       OLLAMA_GO_TEMPLATE: "1"
-      OLLAMA_CONTEXT_LENGTH: "${OLLAMA_CONTEXT_LENGTH:-512}"
-      LEGACY_CUDA_GPU_LAYERS: "${LEGACY_CUDA_GPU_LAYERS:-auto}"
+      OLLAMA_CONTEXT_LENGTH: "${OLLAMA_CONTEXT_LENGTH:-4096}"
     volumes:
       - models:/root/.ollama
     devices:

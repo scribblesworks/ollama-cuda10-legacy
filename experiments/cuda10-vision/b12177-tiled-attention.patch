@@ -1,0 +1,14 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9606,7 +9606,10 @@
+         if (!path || !*path) return nullptr;
+         void * library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+         if (!library) return nullptr;
+-        auto symbol = reinterpret_cast<kepler_attention_fn>(dlsym(library, "kepler_attention_v1"));
++        const char * tiled = std::getenv("LLAMA_KEPLER_ATTENTION_TILED");
++        const char * symbol_name = tiled && strcmp(tiled, "1") == 0
++            ? "kepler_attention_tiled_v1" : "kepler_attention_v1";
++        auto symbol = reinterpret_cast<kepler_attention_fn>(dlsym(library, symbol_name));
+         if (!symbol) dlclose(library);
+         return symbol;
+     }();

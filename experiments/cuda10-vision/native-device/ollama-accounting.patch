@@ -1,0 +1,97 @@
+--- a/llm/llama_server_test.go
++++ b/llm/llama_server_test.go
+@@ -3390,6 +3390,25 @@
+ 	}
+ }
+ 
++func TestKeplerProjectorBufferAccounting(t *testing.T) {
++	runner := &llamaServerRunner{}
++	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
++	for _, msg := range []string{
++		"load_tensors: offloaded 18/18 layers to GPU",
++		"load_tensors: CUDA0 model buffer size = 80 MiB",
++		"vision_weights: CUDA0 projector buffer size = 12 MiB",
++		"vision_weights: CUDA0 projector buffer size = 4 MiB",
++		"vision_weights: CPU projector buffer size = 8 MiB",
++		"reserve_compute_meta: CPU compute buffer size = 2 MiB",
++	} {
++		_, _ = w.Write([]byte(msg + "\n"))
++	}
++	total, gpu := runner.MemorySize()
++	if total != 94<<20 || gpu != 84<<20 || runner.vramByDevice["CUDA0"] != gpu {
++		t.Fatalf("mixed projector placement: total=%d gpu=%d device=%d", total, gpu, runner.vramByDevice["CUDA0"])
++	}
++}
++
+ func TestMemoryParsingWriterMemorySizeFullOffload(t *testing.T) {
+ 	tests := []struct {
+ 		name             string
+--- a/llm/llama_server.go
++++ b/llm/llama_server.go
+@@ -154,6 +154,7 @@
+ 	client             *http.Client
+ 	memoryMu           sync.RWMutex
+ 	memTotal           uint64 // actual total buffer size parsed from llama-server logs (bytes)
++	memHostProjector   uint64 // CPU projector weights and separately reported projector workspace
+ 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
+ 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
+ 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+@@ -1199,6 +1200,7 @@
+ 	s.memGPU = 0
+ 	s.memModelFileBacked = 0
+ 	s.memCPUMappedModel = 0
++	s.memHostProjector = 0
+ 	s.gpuLayers = 0
+ 	s.gpuLayerOverflow = 0
+ 	for k := range s.vramByDevice {
+@@ -2835,6 +2837,7 @@
+ 	memGPU := s.memGPU
+ 	memModelFileBacked := s.memModelFileBacked
+ 	memCPUMappedModel := s.memCPUMappedModel
++	hostProjector := s.memHostProjector
+ 	totalLayers := s.totalLayers
+ 	gpuLayers := s.gpuLayers
+ 	gpuLayerOverflow := s.gpuLayerOverflow
+@@ -2856,7 +2859,8 @@
+ 			}
+ 		}
+ 		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
+-			total = vram
++			// Text-layer offload does not imply device residency of the separate projector.
++			total = vram + hostProjector
+ 		}
+ 		return total, vram
+ 	}
+@@ -2929,7 +2933,7 @@
+ 
+ // bufferSizeRegex matches llama-server buffer size lines and captures the
+ // component so repeated fit/probe values can be replaced by the final load.
+-var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
++var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS|projector)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+ 
+ var (
+ 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
+@@ -3012,11 +3016,14 @@
+ }
+ 
+ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
+-	var total, gpu, modelFileBacked, cpuMappedModel uint64
++	var total, gpu, modelFileBacked, cpuMappedModel, hostProjector uint64
+ 	byDevice := make(map[string]uint64)
+ 
+ 	for key, buffer := range w.buffers {
+ 		total += buffer.bytes
++		if !isGPUBuffer(key.backend) && (key.kind == "projector" || key.component == "reserve_compute_meta" && key.kind == "compute") {
++			hostProjector += buffer.bytes
++		}
+ 		if key.kind == "model" {
+ 			onGPU := isGPUBuffer(key.backend)
+ 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
+@@ -3041,6 +3048,7 @@
+ 	w.runner.memGPU = gpu
+ 	w.runner.memModelFileBacked = modelFileBacked
+ 	w.runner.memCPUMappedModel = cpuMappedModel
++	w.runner.memHostProjector = hostProjector
+ 	w.runner.vramByDevice = byDevice
+ }
+ 

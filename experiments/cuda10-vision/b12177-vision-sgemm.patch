@@ -1,0 +1,371 @@
+diff --git a/ggml/src/ggml-blas/CMakeLists.txt b/ggml/src/ggml-blas/CMakeLists.txt
+index 5b46b79..4e37be2 100644
+--- a/ggml/src/ggml-blas/CMakeLists.txt
++++ b/ggml/src/ggml-blas/CMakeLists.txt
+@@ -106,3 +106,5 @@ else()
+                         "https://cmake.org/cmake/help/latest/module/FindBLAS.html#blas-lapack-vendors"
+                         " to set correct GGML_BLAS_VENDOR")
+ endif()
++
++target_link_libraries(ggml-blas PRIVATE ${CMAKE_DL_LIBS})
+diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
+index 6feb370..45afb9f 100644
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -6,6 +6,9 @@
+ #include <future>
+ #include <vector>
+ #include <cstring>
++#include <dlfcn.h>
++#include <cmath>
++#include <string>
+ 
+ #if defined(GGML_BLAS_USE_ACCELERATE)
+ #   include <Accelerate/Accelerate.h>
+@@ -23,6 +26,26 @@ struct ggml_backend_blas_context {
+     int n_threads = GGML_DEFAULT_N_THREADS;
+     std::unique_ptr<char[]> work_data;
+     size_t work_size = 0;
++    using cuda_sgemm_t = const char * (*)(int, int, int, const float *, const float *, float *, size_t *, uint64_t *);
++    void * cuda_library = nullptr;
++    cuda_sgemm_t cuda_sgemm = nullptr;
++    using cuda_ffn_t = const char * (*)(int, int, int, int, const float *, const float *, const float *,
++        const float *, const float *, const float *, float *, size_t *, uint64_t *);
++    cuda_ffn_t cuda_ffn = nullptr;
++    size_t resident_calls = 0;
++    size_t resident_fallbacks = 0;
++    size_t cuda_calls = 0;
++    size_t cuda_fallbacks = 0;
++    size_t cuda_peak_staging = 0;
++    uint64_t cuda_ns[7]{};
++    std::string cuda_last_fallback;
++
++    ~ggml_backend_blas_context() {
++        if (cuda_library) {
++            dlclose(cuda_library);
++        }
++    }
++
+ #ifndef GGML_USE_OPENMP
+     std::vector<std::future<void>> tasks;
+ #endif
+@@ -139,6 +162,21 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
+                 x = (float *) wdata + i02*ne_plane + i03*ne02*ne_plane;
+             }
+ 
++            if (ctx->cuda_sgemm) {
++                size_t staging = 0;
++                uint64_t ns[7]{};
++                const char * reason = ctx->cuda_sgemm(ne1, ne01, ne10, y, x, d, &staging, ns);
++                for (size_t i = 0; i < 7; ++i) {
++                    ctx->cuda_ns[i] += ns[i];
++                }
++                ctx->cuda_peak_staging = std::max(ctx->cuda_peak_staging, staging);
++                if (!reason) {
++                    ++ctx->cuda_calls;
++                    continue;
++                }
++                ++ctx->cuda_fallbacks;
++                ctx->cuda_last_fallback = reason;
++            }
+             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                         ne1, ne01, ne10,
+                         1.0f,   y, ne10,
+@@ -502,7 +540,158 @@ static ggml_backend_dev_t ggml_backend_blas_reg_get_device(ggml_backend_reg_t re
+     GGML_UNUSED(index);
+ }
+ 
++static ggml_backend_t ggml_backend_blas_init_kepler_vision(const char * path) {
++    void * library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    if (!library) {
++        GGML_LOG_WARN("vision CUDA10 library unavailable: %s\n", dlerror());
++        return nullptr;
++    }
++    auto fn = reinterpret_cast<ggml_backend_blas_context::cuda_sgemm_t>(dlsym(library, "kepler_vision_sgemm_v3"));
++    if (!fn) {
++        GGML_LOG_WARN("vision CUDA10 SGEMM symbol unavailable: %s\n", dlerror());
++        dlclose(library);
++        return nullptr;
++    }
++    auto backend = ggml_backend_blas_init();
++    auto * ctx = static_cast<ggml_backend_blas_context *>(backend->context);
++    ctx->cuda_library = library;
++    ctx->cuda_sgemm = fn;
++    const char * resident = std::getenv("LLAMA_KEPLER_VISION_RESIDENT");
++    if (resident && std::strcmp(resident, "1") == 0) {
++        ctx->cuda_ffn = reinterpret_cast<ggml_backend_blas_context::cuda_ffn_t>(
++            dlsym(library, "kepler_vision_swiglu_v1"));
++        if (!ctx->cuda_ffn) {
++            GGML_LOG_WARN("resident vision entry point unavailable; keeping the original graph\n");
++        }
++    }
++    return backend;
++}
++
++static const float * resident_f32(const ggml_tensor * weight, std::vector<float> & converted) {
++    if (weight->type == GGML_TYPE_F32) {
++        return static_cast<const float *>(weight->data);
++    }
++    converted.resize(ggml_nelements(weight));
++    const auto to_float = ggml_get_type_traits(weight->type)->to_float;
++    for (int64_t row = 0; row < weight->ne[1]; ++row) {
++        to_float(static_cast<const char *>(weight->data) + row * weight->nb[1],
++                 converted.data() + row * weight->ne[0], weight->ne[0]);
++    }
++    return converted.data();
++}
++
++static void resident_ffn_compute(ggml_tensor * dst, int ith, int, void * userdata) {
++    if (ith != 0) {
++        return;
++    }
++    auto * ctx = static_cast<ggml_backend_blas_context *>(userdata);
++    const int rows = dst->ne[1];
++    const int input = dst->src[0]->ne[0], hidden = dst->src[1]->ne[1], output = dst->ne[0];
++    const auto x = static_cast<const float *>(dst->src[0]->data);
++    std::vector<float> up_f32, gate_f32, down_f32;
++    const auto up = resident_f32(dst->src[1], up_f32);
++    const auto gate = resident_f32(dst->src[2], gate_f32);
++    const auto down = resident_f32(dst->src[3], down_f32);
++    const auto ub = dst->src[4] ? static_cast<const float *>(dst->src[4]->data) : nullptr;
++    const auto gb = dst->src[5] ? static_cast<const float *>(dst->src[5]->data) : nullptr;
++    auto out = static_cast<float *>(dst->data);
++    size_t staged = 0;
++    uint64_t data[7]{};
++    const char * reason = ctx->cuda_ffn(rows, input, hidden, output,
++        x, up, gate, down, ub, gb, out, &staged, data);
++    ctx->cuda_peak_staging = std::max(ctx->cuda_peak_staging, staged);
++    for (size_t i = 0; i < 7; ++i) {
++        ctx->cuda_ns[i] += data[i];
++    }
++    if (!reason) {
++        ++ctx->resident_calls;
++        ctx->cuda_calls += 3;
++        return;
++    }
++    ++ctx->resident_fallbacks;
++    ctx->cuda_fallbacks += 3;
++    ctx->cuda_last_fallback = reason;
++    std::vector<float> u(size_t(rows) * hidden), g(size_t(rows) * hidden);
++    const auto multiply = [](int m, int n, int k, const float * y, const float * w, float * c) {
++        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k,
++                    1.f, y, k, w, k, 0.f, c, n);
++    };
++    multiply(rows, hidden, input, x, up, u.data());
++    multiply(rows, hidden, input, x, gate, g.data());
++    for (size_t i = 0; i < u.size(); ++i) {
++        const float gate_value = g[i] + (gb ? gb[i % hidden] : 0.f);
++        const float up_value = u[i] + (ub ? ub[i % hidden] : 0.f);
++        u[i] = gate_value / (1.f + std::exp(-gate_value)) * up_value;
++    }
++    multiply(rows, output, hidden, u.data(), down, out);
++}
++
++static ggml_tensor * ggml_backend_blas_build_kepler_ffn(ggml_backend_t backend, ggml_context * graph,
++        ggml_tensor * x, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down,
++        ggml_tensor * ub, ggml_tensor * gb) {
++    auto * ctx = static_cast<ggml_backend_blas_context *>(backend->context);
++    const auto matrix = [](const ggml_tensor * t) {
++        return t && ggml_is_matrix(t) && ggml_is_contiguous(t) &&
++            t->ne[0] > 0 && t->ne[0] <= 16384 && t->ne[1] > 0 && t->ne[1] <= 16384;
++    };
++    const auto weight = [&](const ggml_tensor * t) {
++        return matrix(t) && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
++    };
++    if (!ctx->cuda_ffn || !matrix(x) || x->type != GGML_TYPE_F32 ||
++        !weight(up) || !weight(gate) || !weight(down) ||
++        up->ne[0] != x->ne[0] || gate->ne[0] != x->ne[0] ||
++        gate->ne[1] != up->ne[1] || down->ne[0] != up->ne[1]) {
++        return nullptr;
++    }
++    const auto bias = [&](const ggml_tensor * t) {
++        return !t || (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
++                      ggml_is_vector(t) && t->ne[0] == up->ne[1]);
++    };
++    if (!bias(ub) || !bias(gb)) {
++        return nullptr;
++    }
++    // Bound CPU weight conversion and fallback scratch independently of VRAM.
++    const int64_t floats = ggml_nelements(up) + ggml_nelements(gate) + ggml_nelements(down) +
++        2 * x->ne[1] * up->ne[1];
++    if (floats * sizeof(float) > 256 * size_t(1024 * 1024)) {
++        return nullptr;
++    }
++    ggml_tensor * args[] = {x, up, gate, down, ub, gb};
++    return ggml_custom_4d(graph, GGML_TYPE_F32, down->ne[1], x->ne[1], 1, 1,
++                         args, 6, resident_ffn_compute, 1, ctx);
++}
++
++static void ggml_backend_blas_report_kepler_vision(ggml_backend_t backend) {
++    auto * ctx = static_cast<ggml_backend_blas_context *>(backend->context);
++    if (ctx->cuda_sgemm && (ctx->cuda_calls || ctx->cuda_fallbacks)) {
++        GGML_LOG_INFO("vision BLAS: CUDA10 SGEMM planes=%zu, CPU SGEMM fallback planes=%zu, peak staged bytes=%zu, last fallback=%s\n",
++                      ctx->cuda_calls, ctx->cuda_fallbacks, ctx->cuda_peak_staging,
++                      ctx->cuda_last_fallback.empty() ? "none" : ctx->cuda_last_fallback.c_str());
++        GGML_LOG_INFO("vision CUDA10 transfers: uploads=%llu, upload_bytes=%llu, downloads=%llu, download_bytes=%llu, resident_groups=%zu, resident_fallbacks=%zu\n",
++                      (unsigned long long)ctx->cuda_ns[3], (unsigned long long)ctx->cuda_ns[4],
++                      (unsigned long long)ctx->cuda_ns[5], (unsigned long long)ctx->cuda_ns[6],
++                      ctx->resident_calls, ctx->resident_fallbacks);
++        if (ctx->cuda_ns[0] || ctx->cuda_ns[1] || ctx->cuda_ns[2]) {
++            GGML_LOG_INFO("vision CUDA10 host timings: upload_ms=%.2f, sgemm_sync_ms=%.2f, download_ms=%.2f\n",
++                          ctx->cuda_ns[0] / 1e6, ctx->cuda_ns[1] / 1e6, ctx->cuda_ns[2] / 1e6);
++        }
++    }
++    ctx->cuda_calls = ctx->cuda_fallbacks = ctx->cuda_peak_staging = 0;
++    ctx->cuda_last_fallback.clear();
++    ctx->resident_calls = ctx->resident_fallbacks = 0;
++    std::memset(ctx->cuda_ns, 0, sizeof(ctx->cuda_ns));
++}
++
+ static void * ggml_backend_blas_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (std::strcmp(name, "ggml_backend_blas_build_kepler_ffn") == 0) {
++        return (void *)ggml_backend_blas_build_kepler_ffn;
++    }
++    if (std::strcmp(name, "ggml_backend_blas_report_kepler_vision") == 0) {
++        return (void *)ggml_backend_blas_report_kepler_vision;
++    }
++    if (std::strcmp(name, "ggml_backend_blas_init_kepler_vision") == 0) {
++        return (void *)ggml_backend_blas_init_kepler_vision;
++    }
+     if (std::strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         return (void *)ggml_backend_blas_set_n_threads;
+     }
+diff --git a/tools/mtmd/clip-graph.h b/tools/mtmd/clip-graph.h
+index a0669d1..e2d2f19 100644
+--- a/tools/mtmd/clip-graph.h
++++ b/tools/mtmd/clip-graph.h
+@@ -24,6 +24,7 @@ struct build_vit_opts {
+ };
+ 
+ struct clip_graph {
++    clip_ctx * const ctx_clip;
+     const clip_model & model;
+     const clip_hparams & hparams;
+     projector_type proj_type;
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+index d4e0fc9..d9cfe80 100644
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -157,6 +157,10 @@ struct clip_ctx {
+ 
+     ggml_backend_t backend = nullptr;
+     ggml_backend_t backend_cpu = nullptr;
++    ggml_backend_t backend_vision_blas = nullptr;
++    void (*report_vision_blas)(ggml_backend_t) = nullptr;
++    ggml_tensor * (*build_resident_ffn)(ggml_backend_t, ggml_context *, ggml_tensor *,
++        ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *) = nullptr;
+     ggml_backend_buffer_ptr buf;
+ 
+ 
+@@ -174,7 +178,7 @@ struct clip_ctx {
+ 
+     bool support_batch = false;
+ 
+-    clip_ctx(clip_context_params & ctx_params) {
++    clip_ctx(clip_context_params & ctx_params, bool vision = false) {
+         flash_attn_type = ctx_params.flash_attn_type;
+         no_alloc = ctx_params.no_alloc;
+         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+@@ -201,6 +205,27 @@ struct clip_ctx {
+         } else {
+             backend = backend_cpu;
+             LOG_INF("%s: CLIP using CPU backend\n", __func__);
++            const char * path = vision && !ctx_params.no_alloc ? std::getenv("LLAMA_KEPLER_VISION_LIBRARY") : nullptr;
++            if (path && path[0]) {
++                auto reg = ggml_backend_reg_by_name("BLAS");
++                using init_t = ggml_backend_t (*)(const char *);
++                auto init = reg ? reinterpret_cast<init_t>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_init_kepler_vision")) : nullptr;
++                backend_vision_blas = init ? init(path) : nullptr;
++                if (backend_vision_blas) {
++                    report_vision_blas = reinterpret_cast<decltype(report_vision_blas)>(
++                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_report_kepler_vision"));
++                    if (!ctx_params.cb_eval) {
++                        build_resident_ffn = reinterpret_cast<decltype(build_resident_ffn)>(
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_build_kepler_ffn"));
++                    }
++                    LOG_INF("%s: CPU vision weights and operations; eligible vision SGEMM attempts CUDA10\n", __func__);
++                    backend_ptrs.push_back(backend_vision_blas);
++                    backend_buft.push_back(ggml_backend_get_default_buffer_type(backend_vision_blas));
++                } else {
++                    LOG_WRN("%s: CUDA10 vision SGEMM unavailable; vision remains on CPU\n", __func__);
++                }
++            }
+         }
+ 
+         if (ctx_params.image_min_tokens > 0) {
+@@ -225,6 +250,8 @@ struct clip_ctx {
+     }
+ 
+     ~clip_ctx() {
++        sched.reset();
++        ggml_backend_free(backend_vision_blas);
+         ggml_backend_free(backend);
+         if (backend != backend_cpu) {
+             ggml_backend_free(backend_cpu);
+@@ -242,6 +269,7 @@ struct clip_ctx {
+ //
+ 
+ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
++        ctx_clip(ctx),
+         model(ctx->model),
+         hparams(model.hparams),
+         proj_type(ctx->proj_type()),
+@@ -270,6 +298,7 @@ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
+ }
+ 
+ clip_graph::clip_graph(const clip_graph & parent) :
++        ctx_clip(parent.ctx_clip),
+         model(parent.model),
+         hparams(parent.hparams),
+         proj_type(parent.proj_type),
+@@ -662,6 +691,15 @@ ggml_tensor * clip_graph::build_ffn(
+         ffn_op_type type_op,
+         int il) const {
+ 
++    if (proj_type == PROJECTOR_TYPE_GLM4V && type_op == FFN_SILU &&
++        hparams.swiglu_clamp == 0.0f && ctx_clip->build_resident_ffn) {
++        if (ggml_tensor * resident = ctx_clip->build_resident_ffn(ctx_clip->backend_vision_blas,
++                ctx0, cur, up, gate, down, up_b, gate_b)) {
++            cb(resident, "ffn_resident_swiglu", il);
++            return down_b ? ggml_add(ctx0, resident, down_b) : resident;
++        }
++    }
++
+     ggml_tensor * tmp = up ? build_mm(up, cur) : cur;
+     cb(tmp, "ffn_up", il);
+ 
+@@ -5108,7 +5146,7 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
+         bool skip_audio = false;
+ 
+         if (loader.has_vision) {
+-            ctx_vision = new clip_ctx(ctx_params);
++            ctx_vision = new clip_ctx(ctx_params, true);
+             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
+             loader.load_tensors(*ctx_vision);
+             loader.init_ctx(*ctx_vision);
+@@ -7531,6 +7569,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+     }
+ 
+     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
++    if (ctx->report_vision_blas) {
++        ctx->report_vision_blas(ctx->backend_vision_blas);
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
+         return false;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 4596e78..1dbe600 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -896,7 +896,10 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
+     // TODO @ngxson : move this log line to debug when it become more stable
+     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
+ 
++    const int64_t vision_start = ggml_time_us();
+     res = mtmd_batch_encode(mbatch.get());
++    SLT_INF(slot, "vision encode time = %.2f ms (included in prompt processing)\n",
++            (ggml_time_us() - vision_start) / 1000.0);
+     if (res != 0) {
+         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+         return -1;
