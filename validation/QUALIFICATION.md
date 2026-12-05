@@ -1,6 +1,6 @@
 # CUDA 10.2 qualification
 
-The default image uses the CUDA matrix bridge. The native image uses the selectable Kepler ggml backend. The test host had a GTX 760 (sm_30), 1,998 MiB of GPU memory, driver 470.256.02 and CUDA 10.2.89. Tests used Ollama d63b702609c4300a2ca07be2bdb0adb9834725e5 and llama.cpp 6c01da6278ab6c69ed67d9124806b50d2b299ba7. The no-cache native image ID was sha256:2ebbdff91a6e3fce90462d115d3e65a3e0458664582386350853a5c629b44dad. All 36 build inputs matched inputs.sha256.
+At the time of qualification, the default image used the CUDA matrix bridge. The qualified native image used the Kepler ggml backend. The test host had a GTX 760 (sm_30), 1,998 MiB of GPU memory, driver 470.256.02 and CUDA 10.2.89. Tests used Ollama d63b702609c4300a2ca07be2bdb0adb9834725e5 and llama.cpp 6c01da6278ab6c69ed67d9124806b50d2b299ba7. The no-cache native image ID was sha256:2ebbdff91a6e3fce90462d115d3e65a3e0458664582386350853a5c629b44dad. All 36 build inputs matched inputs.sha256.
 
 ## Independent numerical contracts
 

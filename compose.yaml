@@ -1,10 +1,12 @@
 services:
   ollama:
-    image: ${OLLAMA_CUDA_IMAGE:-${OLLAMA_LEGACY_IMAGE:-ollama-cuda:latest}}
+    image: ${OLLAMA_CUDA_IMAGE:-${OLLAMA_LEGACY_IMAGE:-ollama-cuda:${OLLAMA_CUDA_DEFAULT_TAG:-latest}}}
     pull_policy: never
     build:
       context: .
-      target: ${OLLAMA_CUDA_BACKEND:-bridge}
+      target: ${OLLAMA_CUDA_BACKEND:-native}
+      tags:
+        - "ollama-cuda:${OLLAMA_CUDA_BACKEND:-native}"
       args:
         CUDA_ARCH: "${CUDA_ARCH:-30}"
     ports:

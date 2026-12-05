@@ -1,6 +1,6 @@
 # Ollama for CUDA 10.2
 
-Build Ollama v0.40.16 and the b12177 llama.cpp runner from this directory. Both image targets support text and image requests through the Ollama API. The default bridge uses CUDA for eligible vision and text matrix products. The native target can also keep supported graph regions and KV buffers on the GPU. Hardware qualification covers Linux x86-64, compute capability 3.0 and NVIDIA driver 470.256.02.
+Build Ollama v0.40.16 and the b12177 llama.cpp runner from this directory. Both image targets support text and image requests through the Ollama API. The default native backend can keep supported graph regions and KV buffers on the GPU. The bridge uses CUDA for eligible vision and text matrix products. Hardware qualification covers Linux x86-64, compute capability 3.0 and NVIDIA driver 470.256.02.
 
 ```text
 Ollama client -> Ollama HTTP API -> llama.cpp text runner + vision projector
@@ -15,12 +15,14 @@ Ollama client -> Ollama HTTP API -> llama.cpp text runner + vision projector
 Install Docker with Compose and configure the host GPU for CDI. Run these commands from the repository root with Docker access. The build downloads pinned dependencies. The standalone Compose service binds to loopback and mounts its model volume at /root/.ollama.
 
 ```sh
-./build.sh                 # ollama-cuda:latest, bridge
-./build.sh native          # ollama-cuda:native, separate local tag
+./build.sh                 # ollama-cuda:latest and ollama-cuda:native
+./build.sh bridge          # ollama-cuda:bridge
 docker compose up -d ollama
 ```
 
-Set OLLAMA_PORT to a free host port before starting a separate instance. The default is 11434. Set NVIDIA_CDI_DEVICE to the CDI selector for your card. For native serving, use `OLLAMA_CUDA_BACKEND=native OLLAMA_CUDA_IMAGE=ollama-cuda:native docker compose up -d ollama`. An explicit image name takes precedence over the default tag. Existing OLLAMA_LEGACY_IMAGE values are accepted as image-name overrides. The previous text adapter's LEGACY_CUDA_GPU_LAYERS setting applies only to the older runner. The native backend uses the new runner's memory-aware placement. The bridge uses a staged matrix budget and persistent weight cache. Both targets compile for sm_30.
+Set OLLAMA_PORT to a free host port before starting a separate instance. The default is 11434. Set NVIDIA_CDI_DEVICE to the CDI selector for your card. The default build and `./build.sh native` both tag the same image as `ollama-cuda:latest` and `ollama-cuda:native`. Compose uses `ollama-cuda:latest` by default. To serve the bridge build, use `OLLAMA_CUDA_BACKEND=bridge OLLAMA_CUDA_DEFAULT_TAG=bridge docker compose up -d ollama`. Set `OLLAMA_CUDA_IMAGE` to override it. Compose also accepts `OLLAMA_LEGACY_IMAGE` as a fallback override. The previous text adapter's LEGACY_CUDA_GPU_LAYERS setting applies only to the older runner. The native backend uses the new runner's memory-aware placement. The bridge uses a staged matrix budget and persistent weight cache. Both targets compile for sm_30.
+
+Plain `docker build` also selects the native target. To assign both tags directly, run `docker build -t ollama-cuda:latest -t ollama-cuda:native .`
 
 ## Native validation
 

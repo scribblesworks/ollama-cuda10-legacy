@@ -107,6 +107,11 @@ RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.
     && go build -trimpath -buildmode=pie -ldflags='-X github.com/ollama/ollama/version.Version=0.40.16' -o /build/ollama-server-bin . \
     && cmake -DGO_EXECUTABLE=/usr/local/go/bin/go -DSOURCE_DIR=/build/ollama -DBINARY_DIR=/build/go-notices -DOUTPUT_DIR=/build/go-notices -DTARGETS=linux/amd64 -P cmake/generate_go_license.cmake
 
+FROM ocr-runtime AS bridge
+ENV LLAMA_KEPLER_VISION_LIBRARY=/opt/cuda10-vision/libkepler-vision.so \
+    LLAMA_KEPLER_TEXT_LIBRARY=/opt/cuda10-vision/libkepler-vision.so \
+    LLAMA_KEPLER_VISION_STAGING_MIB=96 LLAMA_KEPLER_WEIGHT_CACHE_MIB=512
+
 FROM ocr-runtime AS native
 COPY --from=bounded-ollama /build/ollama-server-bin /usr/bin/ollama
 COPY --from=bounded-ollama /build/go-notices/GO_LICENSE /usr/share/doc/ollama-cuda10/GO_LICENSE
@@ -127,8 +132,3 @@ COPY --from=device-host /work/make-cache-reference /work/check-stability /work/c
 COPY --from=device-host /runtime-notices/ /usr/share/doc/ollama-cuda10/llama.cpp/
 COPY --from=device-kernels /usr/share/doc/libcublas10/copyright /usr/share/doc/ollama-cuda10/NVIDIA-cuBLAS.txt
 COPY --from=device-kernels /usr/share/doc/cuda-cudart-10-2/copyright /usr/share/doc/ollama-cuda10/NVIDIA-CUDA-runtime.txt
-
-FROM ocr-runtime AS bridge
-ENV LLAMA_KEPLER_VISION_LIBRARY=/opt/cuda10-vision/libkepler-vision.so \
-    LLAMA_KEPLER_TEXT_LIBRARY=/opt/cuda10-vision/libkepler-vision.so \
-    LLAMA_KEPLER_VISION_STAGING_MIB=96 LLAMA_KEPLER_WEIGHT_CACHE_MIB=512
